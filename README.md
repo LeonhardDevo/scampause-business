@@ -1,12 +1,17 @@
 # ScamPause Business
 
 **Stop. Call. Confirm. — before every payment that looks different.** ScamPause Business is the pause button a
-small business presses before money leaves the account. An owner or bookkeeper forwards a payment request
+small business presses before money leaves the account. An owner or bookkeeper uploads a payment request
 (PDF, photo, `.eml`) or types it in; ScamPause extracts the amount, payee, bank details and due date, compares
 them with the vendor's history, checks the sender and domain, detects urgency and pressure, routes the payment
 to a second approver, asks for confirmation in Telegram and keeps tamper-evident proof of who verified the
 request, how and when. It never claims a payment is safe: it shows risk signals and enforces independent
 verification through a number you already know.
+
+This repository is a demonstration of the product, not an operating service. It runs without third-party keys on
+seeded demo data (`SCAMPAUSE_DEMO_SEED=true`) with fake and mock drivers: `BILLING_DRIVER=fake`,
+`DOMAIN_INTEL_DRIVER=fake`, `AI_PROVIDER=mock`, `EMBEDDINGS_PROVIDER=hash`, `TELEGRAM_MODE=disabled`. The real
+payment, Telegram and LLM drivers are enabled by configuration (see [Configuration](#configuration)).
 
 Product scope and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Build specification: [`docs/DOMAIN_CONTRACT.md`](docs/DOMAIN_CONTRACT.md).
 Architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Shared platform rules: [`PLATFORM.md`](PLATFORM.md).
@@ -33,8 +38,8 @@ Architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Shared platform ru
 
 ## Features
 
-- Payment request intake from uploads, e-mails and manual entry with automatic extraction of amount, payee,
-  bank details and due date.
+- Payment request intake from uploaded files (PDF, images, saved `.eml` messages) and manual entry with automatic
+  extraction of amount, payee, bank details and due date.
 - Explainable risk signals: changed bank details, look-alike sender domains, urgency and pressure, unusual
   amounts, compared with the vendor master and payment history.
 - Verification by callback to a number already on file, four-eyes approval routing, reminders, escalation and
@@ -42,15 +47,19 @@ Architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Shared platform ru
 - Tamper-evident evidence ledger and audit packets for every decision.
 - Knowledge base with a cited assistant (in the app and in the Telegram bot) that answers from the company's
   own payment policies and refuses when the documents do not cover the question.
-- Workspaces, roles, invitations, two-factor authentication, audit log, subscriptions (fake gateway offline,
-  Stripe when keys are present), privacy tooling (export, deletion, retention).
-- Russian and English everywhere, light and dark themes, no third-party requests at runtime.
+- Workspaces, roles, invitations, two-factor authentication, audit log, subscriptions (fake gateway by default,
+  Stripe or YooKassa through `BILLING_DRIVER`), privacy tooling (export, deletion, retention).
+- Russian and English everywhere, light and dark themes.
+- No third-party assets in the browser: fonts, scripts and styles are served by the app itself. The server side
+  calls out only for DNS and RDAP lookups of sender domains (live driver, mandatory in production; `rdap.org` by
+  default), to the SMTP server you configure and, only when their drivers are enabled, to an LLM provider,
+  Stripe or YooKassa, and Telegram.
 
 ## Stack
 
 | Part | Technology |
 |---|---|
-| `apps/web` | Laravel 13, Inertia 2, Vue 3 + TypeScript, Tailwind 4, shadcn-vue, Pest, Vitest |
+| `apps/web` | Laravel 13, Inertia 3, Vue 3 + TypeScript, Tailwind 4, shadcn-vue, Pest, Vitest |
 | `apps/worker` | Node 24 + TypeScript, BullMQ on Redis 7, Fastify, grammY Telegram bot, TypeScript RAG (`/v1` API), Vitest |
 | Data | Postgres 17 + pgvector (schemas `public`, `rag`, `worker`), Redis 7 |
 | `e2e` | Playwright + axe-core |
@@ -58,7 +67,8 @@ Architecture: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Shared platform ru
 ## Architecture
 
 Two services share one Postgres database (each migrates only its own schemas) and talk to each other over
-HMAC-signed HTTP (`X-Signature: t=…,v1=…`, shared `INTERNAL_API_SECRET`). The web app never sends e-mail or
+HMAC-signed HTTP (`X-Signature: t=…,v1=…`, one `INTERNAL_KEY_*` key per service pair, `INTERNAL_API_SECRET` as
+the fallback outside production). The web app never sends e-mail or
 Telegram messages and never calls an LLM itself: it writes to a transactional **outbox** that the worker relays
 to BullMQ queues. The worker also serves the RAG API (`/v1/chat`, `/v1/documents/*`, `/v1/admin/ai/*`) that the
 web app reaches through `AI_URL`.
@@ -157,16 +167,17 @@ Each app lists its variables in its own `.env.example` ([`apps/web`](apps/web/.e
 
 | Variable | Apps | Managed by env-sync |
 |---|---|---|
-| `INTERNAL_API_SECRET` | web, worker | generated once, identical in both (request signing) |
+| `INTERNAL_API_SECRET` | web, worker | generated once, identical in both (request signing fallback outside production) |
+| `INTERNAL_KEY_WEB_WORKER`, `INTERNAL_KEY_WEB_AI`, `INTERNAL_KEY_WORKER_AI` | web, worker | generated once, identical in every app that uses them (request signing, one key per service pair) |
 | `STRIPE_WEBHOOK_SECRET` | web, worker | generated once, identical in both; Stripe's `whsec_…` with real Stripe |
 | `APP_KEY` | web | generated (`base64:` AES-256 key) |
-| `QUEUE_DASHBOARD_PASSWORD`, `TELEGRAM_WEBHOOK_SECRET` | worker | generated when declared |
+| `QUEUE_DASHBOARD_PASSWORD`, `TELEGRAM_WEBHOOK_SECRET`, `AI_SETTINGS_KEY` | worker | generated when declared |
 | `PRODUCT_NAME`, `PRODUCT_SLUG` | web, worker | filled from `scripts/project.env` when empty |
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `AI_URL` (web, worker) | `http://127.0.0.1:8301` | RAG API served by the worker |
-| `BILLING_DRIVER` (web) | `fake` | `stripe` + `STRIPE_KEY` / `STRIPE_SECRET` / price ids for real billing |
+| `BILLING_DRIVER` (web) | `fake` | `stripe` + `STRIPE_KEY` / `STRIPE_SECRET` for real billing; prices are found in Stripe by lookup key |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_MODE` (worker) | empty, `disabled` | without a token the bot runs offline (`/dev/telegram/update` still works) |
 | `DEV_ROUTES` (worker) | `1` in dev | enables `/dev/*`; ignored in production |
 
@@ -181,7 +192,7 @@ Production env files live in `infra/env/` (see [Deployment](#deployment)).
 | root scripts | `npm run test:scripts` | `node --test` |
 | e2e | `npm run e2e` | Playwright + axe |
 
-The e2e suite runs `chromium-{en,ru}-{light,dark}` plus a mobile project. A network guard fails any test that
+The e2e suite runs `chromium-{en,ru}-{light,dark}` plus two mobile projects. A network guard fails any test that
 requests anything outside localhost, axe-core scans the key pages, and screenshots land in `e2e/artifacts/`.
 `E2E_MODE=managed` (default in CI) recreates `scampause_e2e`, migrates and seeds it and starts web and worker
 with offline drivers; `reuse` runs against a running `npm run dev`; `auto` (local default) picks one of the two.
@@ -201,8 +212,12 @@ settings and secrets. Web is published on `127.0.0.1:8080`, the worker (webhooks
 `127.0.0.1:8081`; put a TLS reverse proxy in front (`/webhooks/*` → worker, everything else → web).
 `--profile sandbox` adds Mailpit as SMTP sink.
 
+The generated env files start from the `.env.example` defaults. In production mode the web app refuses to boot
+until `infra/env/.env.web` sets `DOMAIN_INTEL_DRIVER=live`, `SCAMPAUSE_FINGERPRINT_KEY`, `SCAMPAUSE_FILE_KEY` and a
+billing driver other than `fake` (or `BILLING_ALLOW_FAKE_IN_PRODUCTION=true` for a demo deployment).
+
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the platform checks, web, worker, e2e and image
-builds on every push and pull request.
+builds on pushes to `main` and on every pull request.
 
 ## Troubleshooting on Windows
 
@@ -230,6 +245,7 @@ builds on every push and pull request.
 │  └─ postgres/init/  creates <db>_test, <db>_e2e, extensions and the rag/worker schemas
 ├─ scripts/           setup, tasks (dev/test/lint/stop/doctor), env-sync, project.env
 ├─ docs/              PLAN.md, DOMAIN_CONTRACT.md, ARCHITECTURE.md, adr/, seed-documents/
+├─ contracts/         sample payloads: outbox e-mail, Stripe events, YooKassa notifications and payments
 ├─ design-system/     brand and UI rules
 ├─ docker-compose.yml        local infra
 ├─ docker-compose.prod.yml   full stack
@@ -238,28 +254,41 @@ builds on every push and pull request.
 
 ## License
 
-Proprietary. All rights reserved.
+[MIT](LICENSE). Third-party content in the tree keeps its own license: the Public Suffix List data file
+[`apps/web/storage/app/psl/public_suffix_list.dat`](apps/web/storage/app/psl/public_suffix_list.dat) is under
+MPL-2.0 (see the file header).
 
 ---
 
 ## Русский
 
 **Стоп. Позвони. Подтверди. — перед каждым платежом, который выглядит иначе.** ScamPause Business — это кнопка
-паузы, которую малый бизнес нажимает перед отправкой денег. Владелец или бухгалтер пересылает запрос на оплату
+паузы, которую малый бизнес нажимает перед отправкой денег. Владелец или бухгалтер загружает запрос на оплату
 (PDF, фото, `.eml`) или вводит его вручную; сервис извлекает сумму, получателя, реквизиты и срок, сверяет их с
 историей поставщика, проверяет отправителя и домен, замечает срочность и давление, направляет платёж второму
 согласующему, запрашивает подтверждение в Telegram и сохраняет неизменяемое доказательство того, кто, как и
 когда проверил запрос. Сервис никогда не утверждает, что платёж безопасен: он показывает сигналы риска и требует
 независимой проверки по номеру, который у вас уже есть.
 
+Этот репозиторий — демонстрация продукта, а не действующий сервис. Он запускается без сторонних ключей на
+демо-данных (`SCAMPAUSE_DEMO_SEED=true`) с fake- и mock-драйверами: `BILLING_DRIVER=fake`,
+`DOMAIN_INTEL_DRIVER=fake`, `AI_PROVIDER=mock`, `EMBEDDINGS_PROVIDER=hash`, `TELEGRAM_MODE=disabled`. Настоящие
+драйверы платежей, Telegram и LLM включаются конфигурацией (переменные — в `.env.example` приложений
+[`apps/web`](apps/web/.env.example) и [`apps/worker`](apps/worker/.env.example)).
+
 ### Возможности
 
-- Приём запросов на оплату из файлов, писем и ручного ввода с извлечением суммы, получателя, реквизитов и срока.
+- Приём запросов на оплату из загруженных файлов (PDF, изображения, сохранённые письма `.eml`) и ручного ввода
+  с извлечением суммы, получателя, реквизитов и срока.
 - Объяснимые сигналы риска: смена реквизитов, похожие домены, срочность, необычные суммы.
 - Проверка звонком по известному номеру, согласование в четыре глаза, напоминания, эскалация, согласование в Telegram.
 - Неизменяемый журнал доказательств и пакеты для аудита.
 - База знаний и ассистент со ссылками на источники — в приложении и в Telegram-боте.
-- Русский и английский языки, светлая и тёмная темы, никаких сторонних запросов.
+- Русский и английский языки, светлая и тёмная темы.
+- Никаких сторонних ресурсов в браузере: шрифты, скрипты и стили отдаёт само приложение. Серверная часть
+  обращается наружу только за DNS- и RDAP-проверками доменов отправителей (live-драйвер, обязателен в production;
+  по умолчанию `rdap.org`), к настроенному вами SMTP-серверу и, только при включённых драйверах, к
+  LLM-провайдеру, Stripe или ЮKassa и Telegram.
 
 ### Быстрый старт
 
@@ -292,6 +321,12 @@ npm run dev       # web :8300 + vite :5175 + worker :8301
 `npm run env:sync -- --prod`, затем `npm run prod:up`: Postgres, Redis, миграции, web, планировщик и worker
 в Docker-образах без root.
 
+Сгенерированные env-файлы берут значения по умолчанию из `.env.example`. В production-режиме web не запустится,
+пока в `infra/env/.env.web` не заданы `DOMAIN_INTEL_DRIVER=live`, `SCAMPAUSE_FINGERPRINT_KEY`, `SCAMPAUSE_FILE_KEY`
+и драйвер биллинга, отличный от `fake` (либо `BILLING_ALLOW_FAKE_IN_PRODUCTION=true` для демо-развёртывания).
+
 ### Лицензия
 
-Проприетарное ПО. Все права защищены.
+[MIT](LICENSE). Сторонние материалы в репозитории сохраняют собственную лицензию: файл данных Public Suffix List
+[`apps/web/storage/app/psl/public_suffix_list.dat`](apps/web/storage/app/psl/public_suffix_list.dat)
+распространяется по MPL-2.0 (см. заголовок файла).
